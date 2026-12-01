@@ -991,9 +991,31 @@ class UniversalTTSPlugin(Star):
             # 从回复中提取提示词：忽略 [[MUSIC]] 或 [[IMAGE]] 标记本身
             source_text = full_text
             if "[[MUSIC]]" in source_text:
-                source_text = source_text.split("[[MUSIC]]", 1)[1].strip()
+                # 音乐格式：[[MUSIC]]\n---\n提示词...\n---
+                # 先提取 [[MUSIC]] 后面的内容
+                parts = source_text.split("[[MUSIC]]", 1)
+                if len(parts) > 1:
+                    after_marker = parts[1]
+                    # 找到第一个 --- 分隔符，提取中间的内容
+                    if "---" in after_marker:
+                        source_text = after_marker.split("---", 1)[1].strip()
+                    else:
+                        source_text = after_marker.strip()
+                else:
+                    source_text = after_marker.strip()
             elif "[[IMAGE]]" in source_text:
-                source_text = source_text.split("[[IMAGE]]", 1)[1].strip()
+                # 图片格式：[[IMAGE]]\n---\n提示词...\n---
+                # 先提取 [[IMAGE]] 后面的内容
+                parts = source_text.split("[[IMAGE]]", 1)
+                if len(parts) > 1:
+                    after_marker = parts[1]
+                    # 找到第一个 --- 分隔符，提取中间的内容
+                    if "---" in after_marker:
+                        source_text = after_marker.split("---", 1)[1].strip()
+                    else:
+                        source_text = after_marker.strip()
+                else:
+                    source_text = after_marker.strip()
 
             audio_bytes, fmt = await self._synthesize_with_stats(engine, source_text)
             audio_path = self._temp_dir / f"music_{uuid.uuid4().hex}.{fmt}"
@@ -1083,7 +1105,18 @@ class UniversalTTSPlugin(Star):
             if "[[MUSIC]]" in source_text:
                 source_text = source_text.split("[[MUSIC]]", 1)[1].strip()
             elif "[[IMAGE]]" in source_text:
-                source_text = source_text.split("[[IMAGE]]", 1)[1].strip()
+                # 图片格式：[[IMAGE]]\n---\n提示词...\n---
+                # 先提取 [[IMAGE]] 后面的内容
+                parts = source_text.split("[[IMAGE]]", 1)
+                if len(parts) > 1:
+                    after_marker = parts[1]
+                    # 找到第一个 --- 分隔符，提取中间的内容
+                    if "---" in after_marker:
+                        source_text = after_marker.split("---", 1)[1].strip()
+                    else:
+                        source_text = after_marker.strip()
+                else:
+                    source_text = after_marker.strip()
 
             image_bytes, fmt = await self._synthesize_with_stats(engine, source_text)
             image_path = self._temp_dir / f"image_{uuid.uuid4().hex}.{fmt or 'png'}"
