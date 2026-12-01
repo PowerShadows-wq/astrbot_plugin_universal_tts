@@ -992,26 +992,34 @@ class UniversalTTSPlugin(Star):
             source_text = full_text
             if "[[MUSIC]]" in source_text:
                 # 音乐格式：[[MUSIC]]\n---\n提示词...\n---
-                # 先提取 [[MUSIC]] 后面的内容
+                # 提取 [[MUSIC]] 后，首个 "---" 到最后一个 "---" 之间的内容
                 parts = source_text.split("[[MUSIC]]", 1)
                 if len(parts) > 1:
                     after_marker = parts[1]
-                    # 找到第一个 --- 分隔符，提取中间的内容
                     if "---" in after_marker:
-                        source_text = after_marker.split("---", 1)[1].strip()
+                        # 找到第一个 --- 的位置
+                        first_dash = after_marker.find("---")
+                        after_first = after_marker[first_dash + 3:]
+                        # 找到最后一个 ---
+                        last_dash = after_first.rfind("---")
+                        source_text = after_first[:last_dash].strip()
                     else:
                         source_text = after_marker.strip()
                 else:
                     source_text = after_marker.strip()
             elif "[[IMAGE]]" in source_text:
                 # 图片格式：[[IMAGE]]\n---\n提示词...\n---
-                # 先提取 [[IMAGE]] 后面的内容
+                # 提取 [[IMAGE]] 后，首个 "---" 到最后一个 "---" 之间的内容
                 parts = source_text.split("[[IMAGE]]", 1)
                 if len(parts) > 1:
                     after_marker = parts[1]
-                    # 找到第一个 --- 分隔符，提取中间的内容
                     if "---" in after_marker:
-                        source_text = after_marker.split("---", 1)[1].strip()
+                        # 找到第一个 --- 的位置
+                        first_dash = after_marker.find("---")
+                        after_first = after_marker[first_dash + 3:]
+                        # 找到最后一个 ---
+                        last_dash = after_first.rfind("---")
+                        source_text = after_first[:last_dash].strip()
                     else:
                         source_text = after_marker.strip()
                 else:
