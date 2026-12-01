@@ -1,5 +1,4 @@
 """通用 TTS 插件 - 通过钩子拦截消息，自行完成 TTS 合成"""
-"""通用 TTS 插件 - 通过钩子拦截消息，自行完成 TTS 合成"""
 
 import asyncio
 import base64
@@ -48,13 +47,8 @@ except Exception:  # pragma: no cover - 旧版本 AstrBot
 PLUGIN_NAME = "astrbot_plugin_universal_tts"
 
 # 命中这些名字的字段在 WebUI 列表中会被脱敏；前端留空即表示"沿用原值"。
-# 覆盖 api_key / apikey / apiKey / app_key / app_secret / access_token / token / secret / password 等变体。
 _SENSITIVE_FIELD_RE = re.compile(
-    r"(^|[_\-\s])("
-    r"api[_\-]?key|app[_\-]?key|app[_\-]?secret|access[_\-]?token|"
-    r"subscription[_\-]?key|auth[_\-]?token|refresh[_\-]?token|"
-    r"token|secret|password|passwd|pwd"
-    r")([_\-\s]|$)",
+    r"(^|_)(api_key|access_token|subscription_key|token|secret|password)($|_)",
     re.IGNORECASE,
 )
 
@@ -323,18 +317,6 @@ def _get_event_user_ids(event: AstrMessageEvent) -> set[str]:
                 value = sender.get(key)
                 if value:
                     user_ids.add(str(value))
-        elif isinstance(sender, (list, tuple)):
-            for item in sender:
-                if isinstance(item, dict):
-                    for key in ("user_id", "sender_id", "id", "qq", "wxid"):
-                        value = item.get(key)
-                        if value:
-                            user_ids.add(str(value))
-                else:
-                    for attr in ("user_id", "sender_id", "id", "qq", "wxid"):
-                        value = getattr(item, attr, None)
-                        if value:
-                            user_ids.add(str(value))
         elif sender is not None:
             for attr in ("user_id", "sender_id", "id", "qq", "wxid"):
                 value = getattr(sender, attr, None)
@@ -365,33 +347,6 @@ def _read_plugin_version(fallback: str = "0.0.0") -> str:
     except Exception as e:
         logger.debug(f"[UniversalTTS] 读取 metadata.yaml 版本号失败，回退到 {fallback}: {e}")
     return fallback
-
-
-def _extract_prompt(text: str, marker: str) -> str:
-    """从 LLM 回复中提取提示词，忽略 marker 本身与可选的 --- 包裹层。
-
-    支持的写法（marker 以 [[MUSIC]] 为例）：
-      1. ``[[MUSIC]]\\n---\\n提示词...\\n---``  → 取 ``提示词...``
-      2. ``[[MUSIC]] 提示词...``                → 取 ``提示词...``
-      3. ``[[MUSIC]]\\n---\\n提示词...``          → 取 ``提示词...``（只有开头 ---）
-      4. 无 marker                               → 原样返回（strip 后）
-
-    与旧实现的区别：旧实现用 ``rfind("---")`` 取最后一个分隔符，提示词内部
-    含 ``---`` 时会被截断；没有 ``---`` 时 ``find`` 返回 -1 导致错位。这里只剥
-    首尾的 ``---``，提示词内部的 ``---`` 原样保留。
-    """
-    if not text:
-        return ""
-    if marker not in text:
-        return text.strip()
-    body = text.split(marker, 1)[1].strip()
-    # 仅当首行是 --- 时才剥开头包裹
-    if body.startswith("---"):
-        body = body[3:].lstrip()
-    # 仅当结尾是 --- 时才剥结尾包裹
-    if body.rstrip().endswith("---"):
-        body = body.rstrip()[:-3].rstrip()
-    return body.strip()
 
 
 @register(
@@ -429,10 +384,6 @@ class UniversalTTSPlugin(Star):
         self._schema_cache: dict | None = None
         self._preview_jobs: dict[str, dict] = {}
         self._save_jobs: dict[str, dict] = {}
-        # 配置版本号：每次 _apply_engines 成功写回后自增。
-        # 后台保存/删除任务在提交时记录版本，落盘前比对，防止并发 lost update。
-        self._config_version = 0
-        self._config_lock = asyncio.Lock()
         self._register_web_apis()
 
     def _load_bindings(self):
@@ -442,6 +393,18 @@ class UniversalTTSPlugin(Star):
                 self._session_bindings = json.loads(self._bindings_file.read_text(encoding="utf-8"))
             except Exception:
                 self._session_bindings = {}
+
+    def _extract_prompt(self, text: str, marker: str) -> str:
+        """提取 marker 之后的提示词。支持 [[MUSIC]]\n---\nxxx\n--- 与 [[MUSIC]] xxx 两种写法。"""
+        if marker not in text:
+            return text.strip()
+        body = text.split(marker, 1)[1].strip()
+        # 仅当首尾都是 --- 时才剥掉包裹层，避免误伤提示词内部的 ---
+        if body.startswith("---"):
+            body = body[3:].lstrip("\n")
+            if body.rstrip().endswith("---"):
+                body = body.rstrip()[:-3].rstrip()
+        return body.strip()
 
     # ------------------------------------------------------------------
     # 会话活跃记录（只读展示用，不参与引擎选择）
@@ -690,7 +653,7 @@ class UniversalTTSPlugin(Star):
             files.append((path, stat.st_mtime))
 
         removed = 0
-        # ttl_hours == 0 表示"不按时间过期，只按数量上限淘汰"。
+        # ttl_hours = 0 → never expire by time; ttl_hours > 0 → expire after ttl_hours*3600 seconds
         expire_before = now - ttl_hours * 3600 if ttl_hours > 0 else None
         remaining = []
         for path, mtime in files:
@@ -789,75 +752,42 @@ class UniversalTTSPlugin(Star):
                 return self._get_engine_for_config(ec)
         return None
 
-    def _route_patterns(self, kind: str) -> list[str]:
-        """读取某类自动路由的用户消息正则，配置为空时回落默认值。"""
-        key = "music_route_patterns" if kind == "music" else "image_route_patterns"
-        defaults = (
-            DEFAULT_MUSIC_ROUTE_PATTERNS
-            if kind == "music"
-            else DEFAULT_IMAGE_ROUTE_PATTERNS
-        )
-        patterns = self.config.get(key)
-        if patterns is None:
-            patterns = defaults
-        if not isinstance(patterns, (list, tuple)):
-            return []
-        return [str(p).strip() for p in patterns if str(p).strip()]
-
     def _should_route_to_music(self, user_text: str, reply_text: str) -> bool:
-        """回复带 [[MUSIC]] 标记，或用户消息命中音乐需求时自动路由。"""
+        """用户消息命中音乐需求，或回复带 [[MUSIC]] 时自动路由。"""
         if not self.config.get("music_auto_route", True):
             return False
         if _MUSIC_MARKER_RE.search(reply_text or ""):
             return True
-        if not user_text:
-            return False
-        for pattern in self._route_patterns("music"):
-            try:
-                if re.search(pattern, user_text):
-                    return True
-            except re.error as e:
-                if pattern not in self._warned_skip_patterns:
-                    self._warned_skip_patterns.add(pattern)
-                    logger.warning(
-                        f"[UniversalTTS] 音乐路由规则不是有效正则，已忽略: {pattern} ({e})"
-                    )
         return False
 
     def _should_route_to_image(self, user_text: str, reply_text: str) -> bool:
-        """回复带 [[IMAGE]] 标记，或用户消息命中图片需求时自动路由。"""
+        """用户消息命中图片需求，或回复带 [[IMAGE]] 时自动路由。"""
         if not self.config.get("image_auto_route", True):
             return False
         if _IMAGE_MARKER_RE.search(reply_text or ""):
             return True
-        if not user_text:
-            return False
-        for pattern in self._route_patterns("image"):
-            try:
-                if re.search(pattern, user_text):
-                    return True
-            except re.error as e:
-                if pattern not in self._warned_skip_patterns:
-                    self._warned_skip_patterns.add(pattern)
-                    logger.warning(
-                        f"[UniversalTTS] 图片路由规则不是有效正则，已忽略: {pattern} ({e})"
-                    )
         return False
 
     def _decide_reply_mode(
         self, session_id: str, user_text: str, reply_text: str
     ) -> str:
-        """一次回复只决定一种模式：music / image / tts / none。
+        """一次回复只决定一种模式：music / tts / none。
 
         两个钩子都独立调用这个判定，只有匹配自己模式的钩子才执行，
         不依赖钩子之间的相对优先级。
         """
         if self._session_bindings.get(session_id) == DISABLED_ENGINE:
             return "none"
-        if self._should_route_to_image(user_text, reply_text):
+        if self.config.get("image_auto_route", True) and self._should_route_to_image(
+            user_text, reply_text
+        ):
             return "image"
-        if self._should_route_to_music(user_text, reply_text):
-            return "music"
+        if self.config.get("music_auto_route", True):
+            return (
+                "music"
+                if self._should_route_to_music(user_text, reply_text)
+                else "tts"
+            )
         # 手动绑定模式：绑定/全局是音乐引擎时，按 require_marker 决定。
         engine = self._get_engine_for_session(session_id)
         if engine is not None and getattr(engine, "is_music", False):
@@ -1071,16 +1001,8 @@ class UniversalTTSPlugin(Star):
             return
 
         try:
-            # 从回复中提取提示词：忽略 [[MUSIC]] / [[IMAGE]] 标记与可选的 --- 包裹
-            if _MUSIC_MARKER_RE.search(full_text):
-                source_text = _extract_prompt(full_text, "[[MUSIC]]")
-            elif _IMAGE_MARKER_RE.search(full_text):
-                # 音乐钩子偶尔会收到 [[IMAGE]]（LLM 写错），按同一规则提取，避免错位
-                source_text = _extract_prompt(full_text, "[[IMAGE]]")
-            else:
-                source_text = full_text
-            if not source_text:
-                source_text = full_text
+            # 从回复中提取提示词：使用统一的_extract_prompt 方法
+            source_text = self._extract_prompt(full_text, "[[MUSIC]]")
 
             audio_bytes, fmt = await self._synthesize_with_stats(engine, source_text)
             audio_path = self._temp_dir / f"music_{uuid.uuid4().hex}.{fmt}"
@@ -1165,15 +1087,8 @@ class UniversalTTSPlugin(Star):
             return
 
         try:
-            # 从回复中提取提示词：忽略 [[MUSIC]] / [[IMAGE]] 标记与可选的 --- 包裹
-            if _IMAGE_MARKER_RE.search(full_text):
-                source_text = _extract_prompt(full_text, "[[IMAGE]]")
-            elif _MUSIC_MARKER_RE.search(full_text):
-                source_text = _extract_prompt(full_text, "[[MUSIC]]")
-            else:
-                source_text = full_text
-            if not source_text:
-                source_text = full_text
+            # 从回复中提取提示词：使用统一的_extract_prompt 方法
+            source_text = self._extract_prompt(full_text, "[[IMAGE]]")
 
             image_bytes, fmt = await self._synthesize_with_stats(engine, source_text)
             image_path = self._temp_dir / f"image_{uuid.uuid4().hex}.{fmt or 'png'}"
@@ -1233,12 +1148,12 @@ class UniversalTTSPlugin(Star):
         if not text_parts:
             return
         full_text = "".join(text_parts).strip()
-        if not full_text:
+        if len(full_text) < 1:
             return
 
         session_id = _get_session_id(event)
         user_text = str(getattr(event, "message_str", "") or "").strip()
-        # 一次回复只允许一种模式：music/image 由对应钩子处理，tts 由这里处理。
+        # 一次回复只允许一种模式：music 由 music_hook 处理，tts 由这里处理。
         mode = self._decide_reply_mode(session_id, user_text, full_text)
         if mode == "none":
             self._suppress_core_tts(result)
@@ -1333,9 +1248,6 @@ class UniversalTTSPlugin(Star):
         AstrBot 的 respond 阶段用 try/except 包住 event.send 且只写日志，
         发送失败时用户侧完全静默。这里在事件实例上包一层，失败时补发文本，
         成功时行为与原来完全一致。
-
-        注意：这是实例属性覆盖，若其他插件也包装 send 会形成链条；
-        ``_universal_tts_send_wrapped`` 只防本插件重复包装，不防别人。
         """
         if not self.config.get("fallback_to_text_on_send_error", True):
             return
@@ -2113,16 +2025,10 @@ class UniversalTTSPlugin(Star):
         return idx
 
     async def _apply_engines(self, engines: list[dict]) -> None:
-        """写回引擎列表、持久化配置，并重建引擎实例使其立即生效。
-
-        通过 ``_config_lock`` 串行化写入，并在成功后自增 ``_config_version``，
-        供后台任务比对，避免并发保存/删除时 lost update。
-        """
-        async with self._config_lock:
-            self.config["engines"] = engines
-            await self._persist_config()
-            await self._reload_engine_instances()
-            self._config_version += 1
+        """写回引擎列表、持久化配置，并重建引擎实例使其立即生效。"""
+        self.config["engines"] = engines
+        await self._persist_config()
+        await self._reload_engine_instances()
 
     async def _reload_engine_instances(self) -> None:
         """按最新配置重建引擎实例（WebUI 改动后无需重启 AstrBot）。"""
@@ -2217,14 +2123,11 @@ class UniversalTTSPlugin(Star):
         ).strip():
             self._prune_save_jobs()
             job_id = uuid.uuid4().hex
-            # 记录提交时的配置版本，落盘前比对，防止并发 lost update。
-            submit_version = self._config_version
             self._save_jobs[job_id] = {
                 "status": "pending",
                 "progress": 0,
                 "label": "准备中…",
                 "created": time.time(),
-                "submit_version": submit_version,
             }
             asyncio.create_task(
                 self._run_save_job(
@@ -2235,7 +2138,6 @@ class UniversalTTSPlugin(Star):
                     existing,
                     name,
                     template_key,
-                    submit_version,
                 )
             )
             logger.debug(f"[UniversalTTS] 保存引擎任务已提交: {job_id}")
@@ -2271,22 +2173,9 @@ class UniversalTTSPlugin(Star):
         return self._build_engines_payload()
 
     async def _run_save_job(
-        self,
-        job_id,
-        engines,
-        normalized,
-        index,
-        existing,
-        name,
-        template_key,
-        submit_version,
+        self, job_id, engines, normalized, index, existing, name, template_key
     ) -> None:
-        """后台预注册音色，完成后落盘；进度写入 job 供前端轮询。
-
-        ``submit_version`` 是任务提交时的配置版本。落盘前如果发现当前版本已变，
-        说明期间有别的保存/删除写入了新配置，此时只把本任务的 ``normalized``
-        合并进当前列表（按实例名匹配），而不是用提交时的旧快照整体覆盖。
-        """
+        """后台预注册音色，完成后落盘；进度写入 job 供前端轮询。"""
         job = self._save_jobs.get(job_id)
         if job is None:
             return
@@ -2307,43 +2196,9 @@ class UniversalTTSPlugin(Star):
             else:
                 report("cached")
             job.update(progress=95, label="保存配置", updated=time.time())
-
-            # 并发保护：如果期间配置已被别人改过，按最新列表合并而非整体覆盖。
-            if self._config_version != submit_version:
-                current = [dict(e) for e in self._list_engines() if isinstance(e, dict)]
-                merged = []
-                replaced = False
-                for ec in current:
-                    if (
-                        str(ec.get("instance_name") or "").strip()
-                        == str(normalized.get("instance_name") or "").strip()
-                    ):
-                        merged.append(normalized)
-                        replaced = True
-                    else:
-                        merged.append(ec)
-                if not replaced:
-                    merged.append(normalized)
-                # 重新计算 index/existing：按实例名找回位置
-                try:
-                    new_index = next(
-                        i
-                        for i, ec in enumerate(merged)
-                        if str(ec.get("instance_name") or "").strip()
-                        == str(normalized.get("instance_name") or "").strip()
-                    )
-                except StopIteration:
-                    new_index = None
-                new_existing = (
-                    dict(merged[new_index]) if new_index is not None else None
-                )
-                data = await self._commit_engine_save(
-                    merged, normalized, new_index, new_existing, name, template_key
-                )
-            else:
-                data = await self._commit_engine_save(
-                    engines, normalized, index, existing, name, template_key
-                )
+            data = await self._commit_engine_save(
+                engines, normalized, index, existing, name, template_key
+            )
             job.update(status="done", progress=100, label="完成", data=data)
         except Exception as e:
             logger.warning(f"[UniversalTTS] 保存引擎时预注册音色失败: {e}")
@@ -2442,10 +2297,10 @@ class UniversalTTSPlugin(Star):
             self.config["active_engine"] = (
                 str(engines[0].get("instance_name") or "").strip() if engines else ""
             )
-        stale_bindings = [sid for sid, bound in self._session_bindings.items() if bound == removed_name]
-        for sid in stale_bindings:
+        stale = [sid for sid, bound in self._session_bindings.items() if bound == removed_name]
+        for sid in stale:
             del self._session_bindings[sid]
-        if stale_bindings:
+        if stale:
             self._save_bindings()
         await self._apply_engines(engines)
         self._append_history("engines.delete", f"删除引擎「{removed_name}」")
