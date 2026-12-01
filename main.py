@@ -745,24 +745,6 @@ class UniversalTTSPlugin(Star):
             return False
         if _MUSIC_MARKER_RE.search(reply_text or ""):
             return True
-        patterns = self.config.get("music_route_patterns")
-        if patterns is None:
-            patterns = DEFAULT_MUSIC_ROUTE_PATTERNS
-        if not isinstance(patterns, (list, tuple)):
-            return False
-        for raw in patterns:
-            pattern = str(raw).strip()
-            if not pattern:
-                continue
-            try:
-                if re.search(pattern, user_text or ""):
-                    return True
-            except re.error as e:
-                if pattern not in self._warned_skip_patterns:
-                    self._warned_skip_patterns.add(pattern)
-                    logger.warning(
-                        f"[UniversalTTS] 音乐路由规则不是有效正则，已忽略: {pattern} ({e})"
-                    )
         return False
 
     def _should_route_to_image(self, user_text: str, reply_text: str) -> bool:
@@ -771,24 +753,6 @@ class UniversalTTSPlugin(Star):
             return False
         if _IMAGE_MARKER_RE.search(reply_text or ""):
             return True
-        patterns = self.config.get("image_route_patterns")
-        if patterns is None:
-            patterns = DEFAULT_IMAGE_ROUTE_PATTERNS
-        if not isinstance(patterns, (list, tuple)):
-            return False
-        for raw in patterns:
-            pattern = str(raw).strip()
-            if not pattern:
-                continue
-            try:
-                if re.search(pattern, user_text or ""):
-                    return True
-            except re.error as e:
-                if pattern not in self._warned_skip_patterns:
-                    self._warned_skip_patterns.add(pattern)
-                    logger.warning(
-                        f"[UniversalTTS] 图片路由规则不是有效正则，已忽略: {pattern} ({e})"
-                    )
         return False
 
     def _decide_reply_mode(
