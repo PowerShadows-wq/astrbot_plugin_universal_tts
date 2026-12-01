@@ -988,8 +988,13 @@ class UniversalTTSPlugin(Star):
             return
 
         try:
-            # 用户输入才是歌词/风格的来源；LLM 回复只用来判断 [[MUSIC]] 标记。
-            source_text = user_text or full_text
+            # 从回复中提取提示词：忽略 [[MUSIC]] 或 [[IMAGE]] 标记本身
+            source_text = full_text
+            if "[[MUSIC]]" in source_text:
+                source_text = source_text.split("[[MUSIC]]", 1)[1].strip()
+            elif "[[IMAGE]]" in source_text:
+                source_text = source_text.split("[[IMAGE]]", 1)[1].strip()
+
             audio_bytes, fmt = await self._synthesize_with_stats(engine, source_text)
             audio_path = self._temp_dir / f"music_{uuid.uuid4().hex}.{fmt}"
             await asyncio.to_thread(audio_path.write_bytes, audio_bytes)
@@ -1073,7 +1078,13 @@ class UniversalTTSPlugin(Star):
             return
 
         try:
-            source_text = user_text or full_text
+            # 从回复中提取提示词：忽略 [[MUSIC]] 或 [[IMAGE]] 标记本身
+            source_text = full_text
+            if "[[MUSIC]]" in source_text:
+                source_text = source_text.split("[[MUSIC]]", 1)[1].strip()
+            elif "[[IMAGE]]" in source_text:
+                source_text = source_text.split("[[IMAGE]]", 1)[1].strip()
+
             image_bytes, fmt = await self._synthesize_with_stats(engine, source_text)
             image_path = self._temp_dir / f"image_{uuid.uuid4().hex}.{fmt or 'png'}"
             await asyncio.to_thread(image_path.write_bytes, image_bytes)
